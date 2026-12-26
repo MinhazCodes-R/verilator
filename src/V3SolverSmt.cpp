@@ -3061,6 +3061,82 @@ class ConstraintExprVisitor final : public VNVisitor {
         return hoistListp;
     }
 
+    // Reduce a constraint expression to one bit, taking over 'nodep' (IEEE 1800-2023 18.5.1)
+    static AstNodeExpr* toBool(AstNodeExpr* nodep) {
+        if (nodep->width() == 1) return nodep;
+        FileLine* const fl = nodep->fileline();
+        const V3Number zero{fl, nodep->width(), 0};
+        AstNodeExpr* const neqp = new AstNeq{fl, nodep, new AstConst{fl, zero}};
+        neqp->user1(true);
+        return neqp;
+    }
+
+    // Clone a constraint expression, keeping the user1() rand-dependence marks
+    static AstNodeExpr* cloneMarked(AstNodeExpr* nodep) {
+        AstNodeExpr* const newp = nodep->cloneTreePure(false);
+        nodep->foreach([](AstNode* np) { np->clonep()->user1(np->user1()); });
+        return newp;
+    }
+
+    // Unlink the soft constraints under an AstConstraintIf (any depth), appending to softps each
+    // as a soft implication of the enclosing conditions.  'guardp' is the outer conditions.
+    static void takeConditionalSofts(AstConstraintIf* ifp, AstNodeExpr* guardp,
+                                     std::vector<AstConstraintExpr*>& softps) {
+        FileLine* const fl = ifp->fileline();
+        for (const bool isThen : {true, false}) {
+            AstNode* const branchp = isThen ? ifp->thensp() : ifp->elsesp();
+            if (!branchp) continue;
+            // The condition is wider than one bit for the rand_mode gate of a lowered 'dist'
+            AstNodeExpr* condp = toBool(cloneMarked(ifp->condp()));
+            if (!isThen) {
+                AstNodeExpr* const notp = new AstLogNot{fl, condp};
+                notp->user1(condp->user1());
+                condp = notp;
+            }
+            if (guardp) {
+                AstNodeExpr* const andp = new AstLogAnd{fl, cloneMarked(guardp), condp};
+                andp->user1(guardp->user1() || condp->user1());
+                condp = andp;
+            }
+            std::vector<AstNode*> itemps;
+            for (AstNode* itemp = branchp; itemp; itemp = itemp->nextp()) itemps.push_back(itemp);
+            for (AstNode* const itemp : itemps) {
+                if (AstConstraintIf* const subIfp = VN_CAST(itemp, ConstraintIf)) {
+                    takeConditionalSofts(subIfp, condp, softps);
+                } else if (AstConstraintExpr* const exprp = VN_CAST(itemp, ConstraintExpr)) {
+                    if (!exprp->isSoft()) continue;
+                    AstNodeExpr* const bodyp = toBool(exprp->exprp()->unlinkFrBack());
+                    AstLogIf* const implyp = new AstLogIf{fl, cloneMarked(condp), bodyp};
+                    implyp->user1(true);
+                    AstConstraintExpr* const softp
+                        = new AstConstraintExpr{exprp->fileline(), implyp};
+                    softp->isSoft(true);
+                    softps.push_back(softp);
+                    VL_DO_DANGLING(exprp->unlinkFrBack()->deleteTree(), exprp);
+                }
+            }
+            VL_DO_DANGLING(condp->deleteTree(), condp);
+        }
+    }
+
+    // Pre-pass: an AstConstraintIf is folded into a single hard constraint, so move the soft
+    // constraints inside it (including lowered 'dist') after it, to stay soft
+    // (IEEE 1800-2023 18.5.13)
+    static void hoistConditionalSofts(AstNode* itemsp) {
+        for (AstNode* itemp = itemsp; itemp; itemp = itemp->nextp()) {
+            if (const AstConstraintForeach* const foreachp = VN_CAST(itemp, ConstraintForeach)) {
+                hoistConditionalSofts(foreachp->bodyp());
+            } else if (AstConstraintIf* const ifp = VN_CAST(itemp, ConstraintIf)) {
+                std::vector<AstConstraintExpr*> softps;
+                takeConditionalSofts(ifp, nullptr, softps);
+                // In reverse, as each is inserted directly after the 'if'
+                for (auto it = softps.rbegin(); it != softps.rend(); ++it) {
+                    ifp->addNextHere(*it);
+                }
+            }
+        }
+    }
+
 public:
     // CONSTRUCTORS
     explicit ConstraintExprVisitor(AstClass* classp, VMemberMap& memberMap, AstNode* nodep,
@@ -3089,6 +3165,7 @@ public:
             = nodep ? extractConditionalDisableSofts(nodep, nullptr) : nullptr) {
             nodep->addNext(hoistListp);
         }
+        hoistConditionalSofts(nodep);
         iterateAndNextNull(nodep);
     }
 };
