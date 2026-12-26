@@ -601,7 +601,12 @@ class ParamProcessor final {
             key = paramElemString(dtypep->subDTypep()) + "$[*]";
         } else if (const AstEnumDType* const dtypep = VN_CAST(nodep, EnumDType)) {
             // With the items, as prettyDTypeName() omits them, yet a specialization of a class
-            // may declare an enumeration of the same name with other values
+            // may declare an enumeration of the same name with other values. And with the
+            // declaring module, as each declares a distinct type (IEEE 1800-2023 6.22.1)
+            if (const AstNodeModule* const modp
+                = V3LinkDotIfaceCapture::findOwnerModule(const_cast<AstEnumDType*>(dtypep))) {
+                key += " " + modp->name();
+            }
             key += " enum {";
             for (const AstEnumItem* const itemp : dtypep->originalOrThisDTypep()->itemspList()) {
                 const AstConst* const constp = VN_CAST(itemp->valuep(), Const);
