@@ -1202,9 +1202,10 @@ private:
         }
     }
 
-    void handleAssignElement(AstNodeAssign* nodep, AstNodeExpr* lhsp, AstNodeExpr* valueFromp) {
-        // Assign an element or member, maybe nested, of a variable, by editing the variable's
-        // value. Selects, from the element inwards:
+    AstNodeExpr* findElement(AstNodeExpr* lhsp, AstNode*& outVscpr, AstNodeExpr*& outRootpr) {
+        // Find the value of an element or member, maybe nested, of a variable, so that the
+        // caller may edit it within the variable's value, outRootpr. Returns nullptr if there is
+        // nothing to edit. Selects, from the element inwards:
         std::vector<AstNodeExpr*> selps;
         AstNodeExpr* fromp = lhsp;
         while (true) {
@@ -1224,15 +1225,15 @@ private:
         AstVarRef* const varrefp = VN_CAST(fromp, VarRef);
         if (!varrefp) {
             clearOptimizable(fromp, "Array select LHS isn't simple variable");
-            return;
+            return nullptr;
         }
-        if (m_checkOnly || !optimizable()) return;
+        if (m_checkOnly || !optimizable()) return nullptr;
         AstNode* const vscp = varOrScope(varrefp);
         AstNodeExpr* rootp = fetchOutValueNull(vscp);
         if (!rootp) rootp = fetchValueNull(vscp);
         if (!rootp) {  // As initVar couldn't make an initial value of its type
             clearOptimizable(varrefp, "Assigned variable has unsupported data type");
-            return;
+            return nullptr;
         }
         // Find the value of the selected element, making a defaulted array element explicit
         AstNodeExpr* itemp = rootp;
@@ -1240,12 +1241,12 @@ private:
             if (const AstArraySel* const aselp = VN_CAST(selp, ArraySel)) {
                 AstConsArray* const consp = VN_AS(itemp, ConsArray);
                 const AstConst* const indexp = fetchConst(aselp->bitp());
-                if (!indexp->num().fitsInUInt()) return;  // X/Z, or out of bounds
+                if (!indexp->num().fitsInUInt()) return nullptr;  // X/Z, or out of bounds
                 const uint32_t index = indexp->toUInt();
                 const int elements
                     = VN_AS(consp->dtypep()->skipRefp(), UnpackArrayDType)->elementsConst();
                 if (index >= static_cast<uint32_t>(elements)) {
-                    return;  // Ignore a write out of bounds (IEEE 1800-2023 7.4.6)
+                    return nullptr;  // Ignore a write out of bounds (IEEE 1800-2023 7.4.6)
                 }
                 itemp = consp->valuep(index);
                 if (itemp == consp->defaultp()) {  // Make a defaulted element explicit
@@ -1257,6 +1258,16 @@ private:
                 itemp = VN_AS(itemp, ConsStruct)->memberValuep(memberp);
             }
         }
+        outVscpr = vscp;
+        outRootpr = rootp;
+        return itemp;
+    }
+    void handleAssignElement(AstNodeAssign* nodep, AstNodeExpr* lhsp, AstNodeExpr* valueFromp) {
+        // Assign an element or member by editing the variable's value
+        AstNode* vscp = nullptr;
+        AstNodeExpr* rootp = nullptr;
+        AstNodeExpr* const itemp = findElement(lhsp, vscp /*ref*/, rootp /*ref*/);
+        if (!itemp) return;
         // Clone first, as the value assigned may be the old value of the element
         AstNodeExpr* const valuep = newTrackedClone(fetchValue(valueFromp));
         cleanTwoStateValue(valuep, itemp->dtypep());
@@ -1267,10 +1278,23 @@ private:
         assignOutValue(nodep, vscp, rootp);
     }
     void handleAssignSel(AstNodeAssign* nodep, AstSel* selp, AstNodeExpr* valueFromp) {
-        AstVarRef* varrefp = nullptr;
+        AstNodeExpr* basep = nullptr;
         V3Number lsb{nodep};
-        handleAssignSelRecurse(nodep, selp, varrefp /*ref*/, lsb /*ref*/, 0);
-        if (m_checkOnly || !optimizable()) return;
+        handleAssignSelRecurse(nodep, selp, basep /*ref*/, lsb /*ref*/, 0);
+        if (!optimizable()) return;
+        if (VN_IS(basep, ArraySel) || VN_IS(basep, StructSel)) {
+            AstNode* vscp = nullptr;
+            AstNodeExpr* rootp = nullptr;
+            AstNodeExpr* const itemp = findElement(basep, vscp /*ref*/, rootp /*ref*/);
+            if (!itemp) return;
+            V3Number value{fetchConst(valueFromp)->num()};
+            value.opCleanTwoStateNumber(selp->dtypep());
+            VN_AS(itemp, Const)->num().opSelInto(value, lsb, selp->widthConst());
+            assignOutValue(nodep, vscp, rootp);
+            return;
+        }
+        if (m_checkOnly) return;
+        AstVarRef* const varrefp = VN_CAST(basep, VarRef);
         UASSERT_OBJ(varrefp, nodep,
                     "Indicated optimizable, but no variable found on RHS of select");
         AstNode* const vscp = varOrScope(varrefp);
@@ -1294,20 +1318,21 @@ private:
         outconstp->num().opSelInto(value, lsb, selp->widthConst());
         assignOutValue(nodep, vscp, outconstp);
     }
-    void handleAssignSelRecurse(AstNodeAssign* nodep, AstSel* selp, AstVarRef*& outVarrefpRef,
+    void handleAssignSelRecurse(AstNodeAssign* nodep, AstSel* selp, AstNodeExpr*& outBasepRef,
                                 V3Number& lsbRef, int depth) {
-        // Recurse down to find final variable being set (outVarrefp), with
+        // Recurse down to find the variable, element or member being set (outBasepRef), with
         // lsb to be eventually set on lsbRef
         checkNodeInfo(selp);
         iterateAndNextConstNull(selp->lsbp());  // Bit index
-        if (AstVarRef* const varrefp = VN_CAST(selp->fromp(), VarRef)) {
-            outVarrefpRef = varrefp;
+        if (VN_IS(selp->fromp(), VarRef) || VN_IS(selp->fromp(), ArraySel)
+            || VN_IS(selp->fromp(), StructSel)) {
+            outBasepRef = selp->fromp();
             lsbRef = fetchConst(selp->lsbp())->num();
             return;  // And presumably still optimizable()
         }
         if (AstSel* const subselp = VN_CAST(selp->fromp(), Sel)) {
             V3Number sublsb{nodep};
-            handleAssignSelRecurse(nodep, subselp, outVarrefpRef, sublsb /*ref*/, depth + 1);
+            handleAssignSelRecurse(nodep, subselp, outBasepRef, sublsb /*ref*/, depth + 1);
             if (optimizable()) {
                 lsbRef = sublsb;
                 lsbRef.opAdd(sublsb, fetchConst(selp->lsbp())->num());
