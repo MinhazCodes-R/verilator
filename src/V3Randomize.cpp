@@ -322,30 +322,35 @@ class RandomizeMarkVisitor final : public VNVisitor {
         ActiveSet visited;
         return !hierarchyReaches(m_constraintClassp, declClassp, visited);
     }
+    // Mark the classes of the objects held by a rand member of this type
+    void markMemberClasses(const AstNodeDType* dtypep) {
+        dtypep = dtypep->skipRefp();
+        if (const AstClassRefDType* const classRefp = VN_CAST(dtypep, ClassRefDType)) {
+            AstClass* const rclassp = classRefp->classp();
+            if (!rclassp->user1()) {
+                rclassp->user1(IS_RANDOMIZED_GLOBAL);
+                markGlobalConstrainedVars(rclassp);
+                markMembers(rclassp);
+                markDerived(rclassp);
+            }
+        } else if (const AstStructDType* const structp = VN_CAST(dtypep, StructDType)) {
+            if (structp->packed()) return;
+            for (const AstMemberDType* const memberp : structp->memberspList()) {
+                if (memberp->rand().isRandomizable()) markMemberClasses(memberp->subDTypep());
+            }
+        } else if (const AstNodeDType* const subDTypep = dtypep->subDTypep()) {
+            markMemberClasses(subDTypep);
+        }
+    }
     void markMembers(const AstClass* nodep) {
         for (const AstClass* classp = nodep; classp;
              classp = classp->extendsp() ? classp->extendsp()->classp() : nullptr) {
             for (AstNode* const memberp : classp->memberspList()) {
                 AstVar* const varp = VN_CAST(memberp, Var);
                 if (!varp) continue;
-                // If member is randomizable and of class type, mark its class
+                // If member is randomizable, mark the classes of the objects it holds
                 if (varp->rand().isRandomizable()) {
-                    const AstNodeDType* const varDtypep = varp->dtypep()->skipRefp();
-                    const AstClassRefDType* classRefp = VN_CAST(varDtypep, ClassRefDType);
-                    if (!classRefp) {
-                        const AstNodeDType* subDTypep = varDtypep->subDTypep();
-                        if (subDTypep) subDTypep = subDTypep->skipRefp();
-                        classRefp = VN_CAST(subDTypep, ClassRefDType);
-                    }
-                    if (classRefp) {
-                        AstClass* const rclassp = classRefp->classp();
-                        if (!rclassp->user1()) {
-                            rclassp->user1(IS_RANDOMIZED_GLOBAL);
-                            markGlobalConstrainedVars(rclassp);
-                            markMembers(rclassp);
-                            markDerived(rclassp);
-                        }
-                    }
+                    markMemberClasses(varp->dtypep());
                     // If the class is randomized inline, all members use rand mode
                     if (nodep->user1() == IS_RANDOMIZED_INLINE) {
                         RandomizeMode randMode = {};
